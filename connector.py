@@ -17,11 +17,16 @@ STATUS CODES:
 """
 
 import requests
+import base64
+import hashlib
+import hmac
 import json
 import logging
 import os
 import re
-from urllib.parse import unquote
+import struct
+import time
+from urllib.parse import unquote, urlparse
 from datetime import datetime, timedelta
 from dotenv import load_dotenv
 import uuid
@@ -40,12 +45,15 @@ class TabornikiClient:
     
     BASE_URL = "https://baza.taborniki.si"
     LOGIN_URL = f"{BASE_URL}/login"
+    TWO_FACTOR_URL = f"{BASE_URL}/two-factor"
     DASHBOARD_URL = f"{BASE_URL}/admin/members"
     
     # Default session timeout (will be updated from cookie Max-Age during login)
     DEFAULT_SESSION_TIMEOUT = timedelta(hours=2)
     # Refresh session 10 minutes before expiry
     SESSION_REFRESH_BUFFER = timedelta(minutes=10)
+    # Authenticator app codes change every 30 seconds
+    TOTP_INTERVAL = 30
     
     # Status codes
     OK = 0
@@ -59,16 +67,18 @@ class TabornikiClient:
     ERR_PERMISSION = 8
     ERR_UNKNOWN = 9
     
-    def __init__(self, email: str = None, password: str = None):
+    def __init__(self, email: str = None, password: str = None, totp_secret: str = None):
         """
         Initialize the client.
         
         Args:
             email: User email for login
             password: User password for login
+            totp_secret: Authenticator app key (defaults to CONNECTOR_TOTP_SECRET)
         """
         self.email = email or os.environ.get("TABORNIKI_EMAIL")
         self.password = password or os.environ.get("TABORNIKI_PASSWORD")
+        self.totp_secret = totp_secret or os.environ.get("CONNECTOR_TOTP_SECRET")
         
         self.session = requests.Session()
         self.session_expiry = None
@@ -325,6 +335,131 @@ class TabornikiClient:
         logger.debug("Initial tokens obtained successfully")
         return self.OK
     
+    def _is_on_page(self, response, page_url) -> bool:
+        """
+        Check if a response (after redirects) ended on the given page.
+        
+        Args:
+            response: The HTTP response object
+            page_url: URL of the page (e.g., LOGIN_URL)
+            
+        Returns:
+            True if the response is from that page, False otherwise
+        """
+        return urlparse(response.url).path.rstrip("/") == urlparse(page_url).path
+    
+    def _generate_totp_code(self) -> str:
+        """
+        Generate the current 6-digit code.
+        
+        Returns:
+            The code as a string (raises ValueError if the key is not valid base32)
+        """
+        secret = re.sub(r"[\s-]", "", self.totp_secret).upper().rstrip("=")
+        secret += "=" * (-len(secret) % 8)
+        key = base64.b32decode(secret)
+        
+        counter = int(time.time()) // self.TOTP_INTERVAL
+        digest = hmac.new(key, struct.pack(">Q", counter), hashlib.sha1).digest()
+        offset = digest[-1] & 0x0F
+        number = struct.unpack(">I", digest[offset:offset + 4])[0] & 0x7FFFFFFF
+        return f"{number % 1000000:06d}"
+    
+    def _complete_two_factor(self, response):
+        """
+        Complete the two-factor page with a code generated from the authenticator key.
+        
+        Args:
+            response: The login response that ended on the two-factor page
+            
+        Returns:
+            Tuple of (status_code, response after two-factor or None)
+        """
+        if not self.totp_secret:
+            self.last_error = "Two-factor login required but CONNECTOR_TOTP_SECRET is not set"
+            logger.error(self.last_error)
+            return self.ERR_LOGIN, None
+        
+        # The page tells if the account uses the app or codes sent by email
+        try:
+            uses_app = response.json().get("props", {}).get("usesApp")
+        except (json.JSONDecodeError, ValueError, AttributeError):
+            uses_app = None
+        if uses_app is False:
+            self.last_error = "Account uses email codes, turn on the authenticator app in the profile on baza.taborniki.si"
+            logger.error(self.last_error)
+            return self.ERR_LOGIN, None
+        
+        self._update_inertia_version(response)
+        
+        # Second attempt is for a code that was already used or has just expired
+        for attempt in range(2):
+            if attempt > 0:
+                wait = self.TOTP_INTERVAL - time.time() % self.TOTP_INTERVAL + 1
+                logger.info(f"Waiting {wait:.0f} seconds for a new two-factor code...")
+                time.sleep(wait)
+            
+            try:
+                code = self._generate_totp_code()
+            except ValueError:
+                self.last_error = "CONNECTOR_TOTP_SECRET is not a valid authenticator key"
+                logger.error(self.last_error)
+                return self.ERR_INVALID_INPUT, None
+            
+            headers = {
+                "Content-Type": "application/json",
+                "Origin": self.BASE_URL,
+                "Referer": self.TWO_FACTOR_URL,
+                "X-Requested-With": "XMLHttpRequest",
+                "X-XSRF-TOKEN": self._get_xsrf_token(),
+            }
+            headers.update(self._get_inertia_headers())
+            
+            logger.info("Sending two-factor code...")
+            try:
+                response = self.session.post(
+                    self.TWO_FACTOR_URL,
+                    json={"code": code, "trust_device": False},
+                    headers=headers,
+                    allow_redirects=True,
+                    timeout=30
+                )
+            except requests.exceptions.RequestException as e:
+                self.last_error = f"Network error during two-factor login: {e}"
+                logger.error(self.last_error)
+                return self.ERR_NETWORK, None
+            
+            # Correct code: the site returns 409 and the browser then loads the dashboard
+            if response.status_code == 409:
+                logger.debug("Two-factor code accepted, loading dashboard...")
+                try:
+                    response = self.session.get(f"{self.BASE_URL}/admin/dashboard", timeout=30)
+                except requests.exceptions.RequestException as e:
+                    self.last_error = f"Network error loading dashboard after two-factor login: {e}"
+                    logger.error(self.last_error)
+                    return self.ERR_NETWORK, None
+            
+            if response.status_code != 200:
+                self.last_error = f"Two-factor login failed with status code: {response.status_code}"
+                logger.error(self.last_error)
+                return self.ERR_LOGIN, None
+            
+            # Wrong code: the site redirects (302) back to /two-factor
+            if not self._is_on_page(response, self.TWO_FACTOR_URL):
+                return self.OK, response
+            
+            has_errors, error_message = self._check_inertia_errors(response)
+            if not has_errors:
+                # The page can also show the reason as a flash message (e.g., too many attempts)
+                try:
+                    error_message = response.json()["props"]["flash"]["error"]
+                except (json.JSONDecodeError, ValueError, KeyError, TypeError):
+                    pass
+            self.last_error = f"Two-factor login failed: {error_message or 'code was not accepted'}"
+            logger.warning(self.last_error)
+        
+        return self.ERR_LOGIN, None
+    
     def login(self):
         """
         Perform login to the website.
@@ -368,7 +503,6 @@ class TabornikiClient:
         }
         
         logger.info(f"Attempting login for {self.email}...")
-        logger.debug(f"Login request payload: {payload}. Headers: {headers}")
         
         try:
             # Make login request
@@ -387,6 +521,32 @@ class TabornikiClient:
         has_errors, error_message = self._check_inertia_errors(response)
         if has_errors:
             self.last_error = f"Login failed: {error_message}"
+            logger.error(self.last_error)
+            return self.ERR_LOGIN
+        
+        # Password accepted, but the site wants the two-factor code
+        if self._is_on_page(response, self.TWO_FACTOR_URL):
+            status, response = self._complete_two_factor(response)
+            if status != self.OK:
+                return status
+            
+            if not self._is_on_page(response, self.LOGIN_URL):
+                self.is_authenticated = True
+                # Update session timeout from cookie Max-Age if available
+                parsed_timeout = self._parse_session_timeout_from_response(response)
+                if parsed_timeout:
+                    self.session_timeout = parsed_timeout
+                    logger.info(f"Session timeout set to {parsed_timeout.total_seconds()} seconds from cookie")
+                self._update_session_expiry()
+                # Dashboard is a normal HTML page here, not Inertia JSON
+                self._update_inertia_version(response)
+                self._fetch_group_access()
+                logger.info("Login successful!")
+                return self.OK
+        
+        # Still on the login page, so we are not logged in
+        if self._is_on_page(response, self.LOGIN_URL):
+            self.last_error = "Login failed: returned to the login page"
             logger.error(self.last_error)
             return self.ERR_LOGIN
         
@@ -475,6 +635,9 @@ class TabornikiClient:
             logger.error(self.last_error)
             return self.ERR_NETWORK, None
         
+        # Redirects are followed, so an expired session ends on the login or two-factor page
+        session_lost = self._is_on_page(response, self.LOGIN_URL) or self._is_on_page(response, self.TWO_FACTOR_URL)
+        
         # Update session expiry on successful request
         if response.ok or response.status_code == 302:
             self._update_session_expiry()
@@ -482,7 +645,7 @@ class TabornikiClient:
             self._update_inertia_version(response)
         
         # Check if we got a redirect to login (session expired server-side)
-        if response.status_code in (401, 403) or (
+        if session_lost or response.status_code in (401, 403) or (
             response.status_code == 302 and "login" in response.headers.get("Location", "") and allow_redirects
         ):
             logger.info("Session expired server-side, re-authenticating...")
@@ -500,6 +663,12 @@ class TabornikiClient:
                 self.last_error = f"Network error on retry: {e}"
                 logger.error(self.last_error)
                 return self.ERR_NETWORK, None
+            
+            if self._is_on_page(response, self.LOGIN_URL) or self._is_on_page(response, self.TWO_FACTOR_URL):
+                self.is_authenticated = False
+                self.last_error = "Session was not accepted after re-authentication"
+                logger.error(self.last_error)
+                return self.ERR_SESSION, None
         
         return self.OK, response
     
@@ -903,7 +1072,14 @@ class TabornikiClient:
     def logout(self):
         """Logout and clear session."""
         try:
-            self.post(f"{self.BASE_URL}/logout")
+            # Not self.post(), because that would log in again if we are not logged in
+            headers = {
+                "X-XSRF-TOKEN": self._get_xsrf_token(),
+                "X-Requested-With": "XMLHttpRequest",
+                "Origin": self.BASE_URL,
+                "Referer": self.DASHBOARD_URL,
+            }
+            self.session.post(f"{self.BASE_URL}/logout", headers=headers, timeout=30)
         except Exception:
             pass
         finally:

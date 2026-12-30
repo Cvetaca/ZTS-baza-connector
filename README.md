@@ -6,6 +6,7 @@ Python client for interacting with baza.taborniki.si - the membership management
 
 - Automatic XSRF token management
 - Session renewal before expiry
+- Two-factor login with a built-in authenticator code generator
 - Member search and creation
 - Membership (clanarina) import for multiple members
 
@@ -109,3 +110,14 @@ client.logout()
 
 - `CONNECTOR_EMAIL` - Login email
 - `CONNECTOR_PASSWORD` - Login password
+- `CONNECTOR_TOTP_SECRET` - Authenticator app key (see below)
+
+## Two-factor login
+
+1. Log in to baza.taborniki.si as the connector account and open the account settings in the profile.
+2. Turn on two-factor login. The site shows a QR code and a **Key**.
+3. Save the key to `.env` as `CONNECTOR_TOTP_SECRET`. Treat it like a password.
+4. Scan the same QR code with Google Authenticator and enter the code to confirm.
+5. Store the recovery codes somewhere safe.
+
+The connector then generates the codes itself. The server clock must be correct. If a code was already used, login waits up to 31 seconds for the next one and tries once more.
